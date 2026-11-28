@@ -2,7 +2,11 @@
 
 Tkinter と GitPython を使ったデスクトップ向け Git クライアントです。
 
-## 起動
+## Windows 配布版
+
+[Releases](https://github.com/teketekepon/GiTkinter/releases) から Windows x64 用の ZIP をダウンロードし、フォルダーごと展開して `PyGit.exe` を開きます。Python と `uv` のインストールは不要です。事前に [Git for Windows](https://git-scm.com/install/windows) をインストールし、`git --version` が実行できることを確認してください。
+
+## ソースから起動
 
 Git が `PATH` にあり、Python に Tkinter が含まれている環境で、プロジェクト直下から実行します。このワークスペースでは `uv` を `.uv` に配置しています。
 
@@ -12,6 +16,16 @@ Git が `PATH` にあり、Python に Tkinter が含まれている環境で、�
 ```
 
 システムに `uv` をインストール済みの場合は、`.\.uv\uv.exe` を `uv` に置き換えられます。
+
+## Windows 配布版のビルド
+
+Windows x64 上のプロジェクト直下で実行します。Python のインストール先にある `LICENSE.txt` と、同梱する Python パッケージのライセンスを配布物に含めます。ZIP のファイル名には `pyproject.toml` のバージョンを使用します。
+
+```powershell
+$pythonLicense = .\.uv\uv.exe run --locked python -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "LICENSE.txt")'
+.\.uv\uv.exe run --locked --with pyinstaller==6.22.3 python -m PyInstaller --noconfirm --onedir --windowed --name PyGit --specpath build --add-data "${pythonLicense}:." --copy-metadata GitPython --copy-metadata gitdb --copy-metadata smmap launch_pygit.py
+Compress-Archive -LiteralPath dist/PyGit -DestinationPath dist/PyGit-v0.1.0-windows-x64.zip -Force
+```
 
 ## 操作
 
