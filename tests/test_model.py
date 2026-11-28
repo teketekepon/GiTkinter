@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from git import Repo
 from git.exc import GitCommandError
 
-from git_gui.model import Change, ChangeKind, GitRepository, RefKind
+from gitkinter.model import Change, ChangeKind, GitRepository, RefKind
 
 
 class RepositoryDiffTests(unittest.TestCase):
@@ -14,8 +14,8 @@ class RepositoryDiffTests(unittest.TestCase):
         repo = Repo.init(self.path, initial_branch="main")
         self.addCleanup(repo.close)
         with repo.config_writer() as config:
-            config.set_value("user", "name", "PyGit Tests")
-            config.set_value("user", "email", "pygit@example.invalid")
+            config.set_value("user", "name", "GiTkinter Tests")
+            config.set_value("user", "email", "gitkinter@example.invalid")
         self.git = repo.git
         self.repository = GitRepository.open(str(self.path))
         self.addCleanup(self.repository.close)

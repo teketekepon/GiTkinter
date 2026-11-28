@@ -1,10 +1,10 @@
-# PyGit
+# GiTkinter
 
 Tkinter と GitPython を使ったデスクトップ向け Git クライアントです。
 
 ## Windows 配布版
 
-[Releases](https://github.com/teketekepon/GiTkinter/releases) から Windows x64 用の ZIP をダウンロードし、フォルダーごと展開して `PyGit.exe` を開きます。Python と `uv` のインストールは不要です。事前に [Git for Windows](https://git-scm.com/install/windows) をインストールし、`git --version` が実行できることを確認してください。
+[最新リリース](https://github.com/teketekepon/GiTkinter/releases/latest) から `GiTkinter-*-windows-x64.zip` をダウンロードし、フォルダーごと展開して `GiTkinter.exe` を開きます。Python と `uv` のインストールは不要です。事前に [Git for Windows](https://git-scm.com/install/windows) をインストールし、`git --version` が実行できることを確認してください。
 
 ## ソースから起動
 
@@ -12,7 +12,7 @@ Git が `PATH` にあり、Python に Tkinter が含まれている環境で、�
 
 ```powershell
 .\.uv\uv.exe sync --locked
-.\.uv\uv.exe run --locked python -m git_gui
+.\.uv\uv.exe run --locked python -m gitkinter
 ```
 
 システムに `uv` をインストール済みの場合は、`.\.uv\uv.exe` を `uv` に置き換えられます。
@@ -23,8 +23,8 @@ Windows x64 上のプロジェクト直下で実行します。Python のイン�
 
 ```powershell
 $pythonLicense = .\.uv\uv.exe run --locked python -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "LICENSE.txt")'
-.\.uv\uv.exe run --locked --with pyinstaller==6.22.3 python -m PyInstaller --noconfirm --onedir --windowed --name PyGit --specpath build --add-data "${pythonLicense}:." --copy-metadata GitPython --copy-metadata gitdb --copy-metadata smmap launch_pygit.py
-Compress-Archive -LiteralPath dist/PyGit -DestinationPath dist/PyGit-v0.1.0-windows-x64.zip -Force
+.\.uv\uv.exe run --locked --with pyinstaller==6.22.3 python -m PyInstaller --noconfirm --onedir --windowed --name GiTkinter --specpath build --add-data "${pythonLicense}:." --copy-metadata GitPython --copy-metadata gitdb --copy-metadata smmap launch_gitkinter.py
+Compress-Archive -LiteralPath dist/GiTkinter -DestinationPath dist/GiTkinter-v0.1.1-windows-x64.zip -Force
 ```
 
 ## 操作
@@ -39,11 +39,11 @@ Compress-Archive -LiteralPath dist/PyGit -DestinationPath dist/PyGit-v0.1.0-wind
 
 | ファイル | 役割 |
 | --- | --- |
-| `git_gui/model.py` | `GitRepository` に Git 操作を集約し、変更と履歴をデータクラスで返す |
-| `git_gui/graph.py` | コミットグラフのレーン配置・分岐/合流エッジ・色割り当てを計算する |
-| `git_gui/view.py` | 画面、Canvas コミットグラフ、ダイアログ、差分の書式、およびウィジェット状態を管理する |
-| `git_gui/controller.py` | UI イベントを Git 操作に接続し、その結果を Tk のメインスレッドで反映する |
-| `git_gui/__main__.py` | Tk と各コンポーネントを組み立てて起動する |
+| `gitkinter/model.py` | `GitRepository` に Git 操作を集約し、変更と履歴をデータクラスで返す |
+| `gitkinter/graph.py` | コミットグラフのレーン配置・分岐/合流エッジ・色割り当てを計算する |
+| `gitkinter/view.py` | 画面、Canvas コミットグラフ、ダイアログ、差分の書式、およびウィジェット状態を管理する |
+| `gitkinter/controller.py` | UI イベントを Git 操作に接続し、その結果を Tk のメインスレッドで反映する |
+| `gitkinter/__main__.py` | Tk と各コンポーネントを組み立てて起動する |
 
 Git 操作を増やすときは、まず `GitRepository` に操作を追加します。コントローラーの `_mutate` を経由すると、バックグラウンド実行と操作後の再読み込みを共通化できます。
 

@@ -4,7 +4,7 @@
 
 - **テストファイル**: `tests/test_graph.py`
 - **テストクラス**: `GraphLayoutTests` (`unittest.TestCase`)
-- **主なテスト対象**: `git_gui.graph.build_graph_layout`（コミットグラフのレーン配置・分岐/合流エッジ・色割り当て計算）
+- **主なテスト対象**: `gitkinter.graph.build_graph_layout`（コミットグラフのレーン配置・分岐/合流エッジ・色割り当て計算）
 - **実行コマンド**:
   ```powershell
   .\.uv\uv.exe run --locked python -m unittest tests.test_graph -v

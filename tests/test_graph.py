@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import dataclass
 
-from git_gui.graph import build_graph_layout
+from gitkinter.graph import build_graph_layout
 
 
 @dataclass(frozen=True)

@@ -15,6 +15,17 @@ wheels = [
 ]
 
 [[package]]
+name = "gitkinter"
+version = "0.1.1"
+source = { virtual = "." }
+dependencies = [
+    { name = "gitpython" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "gitpython", specifier = ">=3.2.1" }]
+
+[[package]]
 name = "gitpython"
 version = "3.2.1"
 source = { registry = "https://pypi.org/simple" }
@@ -25,17 +36,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/c0/ff/fee293f1ec3e1b64d
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6b/50/2a923c4dc02522ff9567f07c67ed1deca6d5fa9474f4708168b8088dfa37/gitpython-3.2.1-py3-none-any.whl", hash = "sha256:d66b0832aa8755c1a84892937282df0befb16c97e5a64aeebd68be9c5e323f53", size = 231548, upload-time = "2026-10-14T12:20:18.844Z" },
 ]
-
-[[package]]
-name = "pygit"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "gitpython" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "gitpython", specifier = ">=3.2.1" }]
 
 [[package]]
 name = "smmap"

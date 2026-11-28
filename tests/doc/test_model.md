@@ -4,7 +4,7 @@
 
 - **テストファイル**: `tests/test_model.py`
 - **テストクラス**: `RepositoryDiffTests` (`unittest.TestCase`)
-- **主なテスト対象**: `git_gui.model.GitRepository` および関連データモデル（`Change`, `ChangeKind`, `RefKind`, `RepositoryState`, `BranchInfo`, `WorktreeInfo`）
+- **主なテスト対象**: `gitkinter.model.GitRepository` および関連データモデル（`Change`, `ChangeKind`, `RefKind`, `RepositoryState`, `BranchInfo`, `WorktreeInfo`）
 - **実行コマンド**:
   ```powershell
   .\.uv\uv.exe run --locked python -m unittest tests.test_model -v
@@ -15,7 +15,7 @@
 各テストケース実行前に、独立した一時ディレクトリ（`TemporaryDirectory`）で以下を初期化します。
 
 1. 初期ブランチ `main` の空の Git リポジトリを作成（`Repo.init(..., initial_branch="main")`）。
-2. テスト用の `user.name` (`PyGit Tests`) および `user.email` (`pygit@example.invalid`) を設定。
+2. テスト用の `user.name` (`GiTkinter Tests`) および `user.email` (`gitkinter@example.invalid`) を設定。
 3. `GitRepository.open` で対象リポジトリを開き、テスト終了時に `addCleanup` で自動的にクローズ。
 
 ---

@@ -646,7 +646,7 @@ class WorktreeDialog(tk.Toplevel):
 class GitView:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("PyGit")
+        self.root.title("GiTkinter")
         self.root.geometry("1220x780")
         self.root.minsize(920, 640)
         self.root.configure(background=_BACKGROUND)
@@ -701,7 +701,7 @@ class GitView:
     def _build_header(self) -> None:
         header = ttk.Frame(self.root, padding=(20, 12), style="Surface.TFrame")
         header.pack(fill=tk.X)
-        ttk.Label(header, text="PyGit", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 24))
+        ttk.Label(header, text="GiTkinter", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 24))
         self._open = ttk.Button(header, text="開く…")
         self._clone = ttk.Button(header, text="クローン…")
         self._refresh = ttk.Button(header, text="更新")
