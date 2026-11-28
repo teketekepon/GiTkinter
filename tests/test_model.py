@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 
 from git import Repo
 
-from git_gui.model import Change, ChangeKind, GitRepository
+from git_gui.model import Change, ChangeKind, GitRepository, RefKind
 
 
 class RepositoryDiffTests(unittest.TestCase):
@@ -62,3 +62,141 @@ class RepositoryDiffTests(unittest.TestCase):
         staged = self.repository.snapshot()
         self.assertTrue(staged.can_commit)
         self.assertIn("Binary files", self.repository.diff(staged.changes[0]))
+
+    def test_stage_selected_changes_handles_modified_untracked_deleted_and_special_paths(self) -> None:
+        modified = "file [1].txt"
+        deleted = "to delete.txt"
+        untracked = "new file.txt"
+        untouched = "keep unstaged.txt"
+        (self.path / modified).write_text("v1\n", encoding="utf-8")
+        (self.path / deleted).write_text("bye\n", encoding="utf-8")
+        (self.path / untouched).write_text("stay\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Initial commit")
+
+        (self.path / modified).write_text("v2\n", encoding="utf-8")
+        (self.path / deleted).unlink()
+        (self.path / untracked).write_text("hello\n", encoding="utf-8")
+        (self.path / untouched).write_text("edited\n", encoding="utf-8")
+
+        before = self.repository.snapshot().changes
+        targets = [c for c in before if c.path in {modified, deleted, untracked}]
+        self.assertEqual(len(targets), 3)
+
+        self.repository.stage_changes(targets)
+        after = self.repository.snapshot()
+        staged_paths = {c.path for c in after.changes if c.kind is ChangeKind.STAGED}
+        unstaged_paths = {c.path for c in after.changes if c.kind is ChangeKind.UNSTAGED}
+        self.assertEqual(staged_paths, {modified, deleted, untracked})
+        self.assertEqual(unstaged_paths, {untouched})
+
+    def test_unstage_selected_changes_preserves_working_tree_and_handles_renames(self) -> None:
+        mixed = "notes [2].txt"
+        old_name, new_name = "old name.txt", "new name.txt"
+        keep_staged = "stay staged.txt"
+        (self.path / mixed).write_text("base\n", encoding="utf-8")
+        (self.path / old_name).write_text("rename me\n", encoding="utf-8")
+        (self.path / keep_staged).write_text("k1\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Initial commit")
+
+        (self.path / mixed).write_text("staged\n", encoding="utf-8")
+        (self.path / keep_staged).write_text("k2\n", encoding="utf-8")
+        self.git.mv(old_name, new_name)
+        self.repository.stage_all()
+        (self.path / mixed).write_text("working tree\n", encoding="utf-8")
+
+        staged_changes = [
+            c for c in self.repository.snapshot().changes
+            if c.kind is ChangeKind.STAGED and c.path in {mixed, new_name}
+        ]
+        self.assertEqual(len(staged_changes), 2)
+
+        self.repository.unstage_changes(staged_changes)
+        after = self.repository.snapshot()
+        staged_paths = {c.path for c in after.changes if c.kind is ChangeKind.STAGED}
+        self.assertEqual(staged_paths, {keep_staged})
+        self.assertEqual((self.path / mixed).read_text(encoding="utf-8"), "working tree\n")
+        self.assertTrue((self.path / new_name).exists())
+        self.assertFalse((self.path / old_name).exists())
+
+    def test_unstage_selected_and_all_before_first_commit(self) -> None:
+        first = "a [1].txt"
+        second = "b.txt"
+        (self.path / first).write_text("one\n", encoding="utf-8")
+        (self.path / second).write_text("two\n", encoding="utf-8")
+        self.repository.stage_all()
+
+        staged_first = [
+            c for c in self.repository.snapshot().changes
+            if c.kind is ChangeKind.STAGED and c.path == first
+        ]
+        self.repository.unstage_changes(staged_first)
+        mid = self.repository.snapshot()
+        self.assertEqual({c.path for c in mid.changes if c.kind is ChangeKind.STAGED}, {second})
+        self.assertEqual({c.path for c in mid.changes if c.kind is ChangeKind.UNTRACKED}, {first})
+
+        self.repository.unstage_all()
+        after = self.repository.snapshot()
+        self.assertFalse(after.has_staged)
+        self.assertEqual(
+            {c.path for c in after.changes if c.kind is ChangeKind.UNTRACKED},
+            {first, second},
+        )
+
+    def test_unstage_all_keeps_working_tree_changes(self) -> None:
+        path = "tracked.txt"
+        (self.path / path).write_text("base\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Initial commit")
+
+        (self.path / path).write_text("modified\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.assertTrue(self.repository.snapshot().has_staged)
+
+        self.repository.unstage_all()
+        after = self.repository.snapshot()
+        self.assertFalse(after.has_staged)
+        self.assertEqual(len(after.changes), 1)
+        self.assertEqual(after.changes[0], Change(ChangeKind.UNSTAGED, "M", path))
+        self.assertEqual((self.path / path).read_text(encoding="utf-8"), "modified\n")
+
+    def test_graph_commits_scope_refs_and_commit_diff(self) -> None:
+        (self.path / "base.txt").write_text("base\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Base commit")
+        self.git.tag("v1.0")
+
+        self.git.checkout("-b", "feature")
+        (self.path / "feature.txt").write_text("feature work\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Feature commit")
+
+        self.git.checkout("main")
+        (self.path / "main.txt").write_text("main work\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Main commit")
+
+        all_state = self.repository.snapshot(all_branches=True)
+        current_state = self.repository.snapshot(all_branches=False)
+
+        all_subjects = [commit.subject for commit in all_state.commits]
+        current_subjects = [commit.subject for commit in current_state.commits]
+        self.assertIn("Feature commit", all_subjects)
+        self.assertIn("Main commit", all_subjects)
+        self.assertNotIn("Feature commit", current_subjects)
+        self.assertEqual(current_subjects, ["Main commit", "Base commit"])
+
+        head_commit = next(commit for commit in all_state.commits if commit.subject == "Main commit")
+        base_commit = next(commit for commit in all_state.commits if commit.subject == "Base commit")
+        feature_commit = next(commit for commit in all_state.commits if commit.subject == "Feature commit")
+        self.assertTrue(head_commit.is_head)
+        self.assertTrue(any(ref.kind is RefKind.HEAD for ref in head_commit.refs))
+        self.assertTrue(any(ref.kind is RefKind.TAG and ref.name == "v1.0" for ref in base_commit.refs))
+        self.assertTrue(
+            any(ref.kind is RefKind.LOCAL_BRANCH and ref.name == "feature" for ref in feature_commit.refs)
+        )
+
+        diff = self.repository.commit_diff(feature_commit.commit_id)
+        self.assertIn("Feature commit", diff)
+        self.assertIn("+feature work", diff)

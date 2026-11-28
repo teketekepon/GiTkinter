@@ -4,9 +4,10 @@ import tkinter as tk
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
-from .model import Change, ChangeKind, RepositoryState
+from .graph import GRAPH_PALETTE, build_graph_layout
+from .model import Change, ChangeKind, CommitSummary, RefKind, RepositoryState
 
 
 _BACKGROUND = "#edf1f6"
@@ -15,6 +16,7 @@ _INK = "#142238"
 _MUTED = "#4c5d73"
 _BORDER = "#d5dde8"
 _ACCENT = "#2154ae"
+_SELECT_BG = "#dbe8fe"
 _FONT = ("TkDefaultFont", 10)
 
 _GROUP_LABELS = {
@@ -25,17 +27,29 @@ _GROUP_LABELS = {
 }
 _CHANGE_LABELS = {"A": "追加", "M": "変更", "D": "削除", "R": "名前変更", "C": "コピー", "T": "種類変更"}
 
+_REF_STYLES = {
+    RefKind.HEAD: ("#2154ae", "#ffffff", "#19438f"),
+    RefKind.LOCAL_BRANCH: ("#e2f6e8", "#146336", "#9ad7b0"),
+    RefKind.REMOTE_BRANCH: ("#e8eef8", "#2b4c7e", "#b8cae6"),
+    RefKind.TAG: ("#fef3c7", "#92400e", "#f5c96a"),
+}
+
 
 @dataclass(frozen=True)
 class ViewActions:
     open_repository: Callable[[], None]
     clone: Callable[[], None]
     refresh: Callable[[], None]
+    stage_selected: Callable[[], None]
     stage_all: Callable[[], None]
+    unstage_selected: Callable[[], None]
+    unstage_all: Callable[[], None]
     commit: Callable[[], None]
     push: Callable[[], None]
     pull: Callable[[], None]
     select_change: Callable[[], None]
+    select_commit: Callable[[], None]
+    toggle_graph_scope: Callable[[], None]
     close: Callable[[], None]
 
 
@@ -59,7 +73,10 @@ def _diff_lines(content: str) -> Iterator[tuple[str, str]]:
             tag = "addition"
         elif in_hunk and "-" in line[:parents]:
             tag = "deletion"
-        elif not in_hunk and line.startswith(("+++ ", "--- ", "index ", "Binary files ", "rename ")):
+        elif not in_hunk and line.startswith((
+            "+++ ", "--- ", "index ", "Binary files ", "rename ",
+            "commit ", "Author:", "Date:", "Merge:",
+        )):
             tag = "header"
         yield tag, line
 
@@ -67,7 +84,7 @@ def _diff_lines(content: str) -> Iterator[tuple[str, str]]:
 def _scrollable_text(parent: ttk.Frame, **options) -> tk.Text:
     text = tk.Text(
         parent, relief="flat", padx=10, pady=8, background=_SURFACE,
-        foreground=_INK, insertbackground=_INK, selectbackground="#dbe8fe",
+        foreground=_INK, insertbackground=_INK, selectbackground=_SELECT_BG,
         selectforeground=_INK, highlightthickness=0, **options,
     )
     vertical = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=text.yview)
@@ -81,6 +98,232 @@ def _scrollable_text(parent: ttk.Frame, **options) -> tk.Text:
     parent.columnconfigure(0, weight=1)
     parent.rowconfigure(0, weight=1)
     return text
+
+
+class CommitGraphCanvas(ttk.Frame):
+    _ROW_HEIGHT = 28
+    _LANE_WIDTH = 16
+    _LEFT_PAD = 14
+    _NODE_RADIUS = 4
+
+    def __init__(self, parent: ttk.Frame):
+        super().__init__(parent, style="Surface.TFrame")
+        self._commits: tuple[CommitSummary, ...] = ()
+        self._selected_id: str | None = None
+        self._on_select: Callable[[], None] | None = None
+        self._row_rects: dict[str, int] = {}
+
+        self._body_font = tkfont.Font(root=self, family="TkDefaultFont", size=9)
+        self._badge_font = tkfont.Font(root=self, family="TkDefaultFont", size=8, weight="bold")
+        self._hash_font = tkfont.Font(root=self, family="TkFixedFont", size=9)
+
+        self._canvas = tk.Canvas(
+            self, background=_SURFACE, highlightthickness=0, bd=0,
+        )
+        vertical = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self._canvas.yview)
+        horizontal = ttk.Scrollbar(self, orient=tk.HORIZONTAL, command=self._canvas.xview)
+        self._canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self._canvas.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        self._canvas.bind("<Button-1>", self._handle_click)
+        self._canvas.bind("<MouseWheel>", self._handle_wheel)
+        self._canvas.bind("<Configure>", self._handle_resize)
+
+    def set_on_select(self, callback: Callable[[], None]) -> None:
+        self._on_select = callback
+
+    def set_commits(
+        self, commits: tuple[CommitSummary, ...], preserve_selection: bool
+    ) -> None:
+        previous = self._selected_id if preserve_selection else None
+        self._commits = commits
+        ids = {commit.commit_id for commit in commits}
+        self._selected_id = previous if previous in ids else None
+        self._redraw()
+
+    def selected_commit(self) -> CommitSummary | None:
+        if self._selected_id is None:
+            return None
+        for commit in self._commits:
+            if commit.commit_id == self._selected_id:
+                return commit
+        return None
+
+    def clear_selection(self) -> None:
+        if self._selected_id is None:
+            return
+        self._selected_id = None
+        self._update_selection_highlight()
+
+    def _lane_x(self, column: int) -> float:
+        return self._LEFT_PAD + column * self._LANE_WIDTH
+
+    def _handle_click(self, event: tk.Event) -> None:
+        if not self._commits:
+            return
+        row_index = int(self._canvas.canvasy(event.y) // self._ROW_HEIGHT)
+        if 0 <= row_index < len(self._commits):
+            self._selected_id = self._commits[row_index].commit_id
+            self._update_selection_highlight()
+            if self._on_select is not None:
+                self._on_select()
+
+    def _handle_wheel(self, event: tk.Event) -> None:
+        if not self._commits:
+            return
+        steps = -1 if event.delta > 0 else 1
+        self._canvas.yview_scroll(steps * 2, "units")
+
+    def _handle_resize(self, _event: tk.Event) -> None:
+        if not self._commits:
+            return
+        width = max(self._canvas.winfo_width(), self._content_width)
+        for rect_id in self._row_rects.values():
+            x0, y0, _x1, y1 = self._canvas.coords(rect_id)
+            self._canvas.coords(rect_id, x0, y0, width, y1)
+
+    def _update_selection_highlight(self) -> None:
+        for commit_id, rect_id in self._row_rects.items():
+            fill = _SELECT_BG if commit_id == self._selected_id else _SURFACE
+            self._canvas.itemconfigure(rect_id, fill=fill)
+
+    def _redraw(self) -> None:
+        self._canvas.delete("all")
+        self._row_rects.clear()
+        self._content_width = 360
+
+        if not self._commits:
+            self._canvas.create_text(
+                12, 16, text="コミットはまだありません", anchor="w",
+                fill=_MUTED, font=self._body_font,
+            )
+            self._canvas.configure(scrollregion=(0, 0, 240, 40))
+            return
+
+        layout = build_graph_layout(self._commits)
+        graph_width = self._LEFT_PAD + max(layout.max_columns, 1) * self._LANE_WIDTH + 10
+        row_height = self._ROW_HEIGHT
+        max_x = max(self._canvas.winfo_width(), graph_width + 320)
+
+        for row_index, row in enumerate(layout.rows):
+            y_top = row_index * row_height
+            y_mid = y_top + row_height / 2
+            y_bot = y_top + row_height
+            commit = row.commit
+
+            bg_fill = _SELECT_BG if commit.commit_id == self._selected_id else _SURFACE
+            rect_id = self._canvas.create_rectangle(
+                0, y_top, max_x, y_bot, fill=bg_fill, outline="",
+            )
+            self._row_rects[commit.commit_id] = rect_id
+
+            # Subtle separator line between rows.
+            self._canvas.create_line(0, y_bot - 1, max_x, y_bot - 1, fill="#f2f5f9")
+
+            # Pass-through lanes (vertical lines from top to bottom).
+            for lane_col, color_idx in row.pass_through:
+                x = self._lane_x(lane_col)
+                self._canvas.create_line(
+                    x, y_top, x, y_bot, fill=GRAPH_PALETTE[color_idx], width=2,
+                )
+
+            # Incoming edges (from top edge to this commit node).
+            for edge in row.incoming:
+                x0 = self._lane_x(edge.from_col)
+                x1 = self._lane_x(edge.to_col)
+                color = GRAPH_PALETTE[edge.color_index]
+                if edge.from_col == edge.to_col:
+                    self._canvas.create_line(x0, y_top, x1, y_mid, fill=color, width=2)
+                else:
+                    self._canvas.create_line(
+                        x0, y_top, x0, y_top + row_height * 0.35, x1, y_mid,
+                        fill=color, width=2, smooth=True,
+                    )
+
+            # Outgoing edges (from this commit node to bottom edge).
+            for edge in row.outgoing:
+                x0 = self._lane_x(edge.from_col)
+                x1 = self._lane_x(edge.to_col)
+                color = GRAPH_PALETTE[edge.color_index]
+                if edge.from_col == edge.to_col:
+                    self._canvas.create_line(x0, y_mid, x1, y_bot, fill=color, width=2)
+                else:
+                    self._canvas.create_line(
+                        x0, y_mid, x1, y_mid + row_height * 0.35, x1, y_bot,
+                        fill=color, width=2, smooth=True,
+                    )
+
+            # Commit node circle.
+            node_x = self._lane_x(row.column)
+            node_color = GRAPH_PALETTE[row.color_index]
+            r = self._NODE_RADIUS
+            if commit.is_head:
+                self._canvas.create_oval(
+                    node_x - r - 2, y_mid - r - 2, node_x + r + 2, y_mid + r + 2,
+                    fill=_SURFACE, outline=node_color, width=2,
+                )
+                self._canvas.create_oval(
+                    node_x - r + 1, y_mid - r + 1, node_x + r - 1, y_mid + r - 1,
+                    fill=node_color, outline="",
+                )
+            else:
+                self._canvas.create_oval(
+                    node_x - r, y_mid - r, node_x + r, y_mid + r,
+                    fill=node_color, outline=_SURFACE, width=1.5,
+                )
+
+            # Text and ref badges.
+            cursor_x = graph_width
+            hash_text = commit.short_id
+            self._canvas.create_text(
+                cursor_x, y_mid, text=hash_text, anchor="w",
+                fill=_MUTED, font=self._hash_font,
+            )
+            cursor_x += self._hash_font.measure(hash_text) + 10
+
+            for ref in commit.refs:
+                bg, fg, outline = _REF_STYLES[ref.kind]
+                text_w = self._badge_font.measure(ref.name)
+                pad_x = 6
+                badge_w = text_w + pad_x * 2
+                self._canvas.create_rectangle(
+                    cursor_x, y_mid - 8, cursor_x + badge_w, y_mid + 8,
+                    fill=bg, outline=outline, width=1,
+                )
+                self._canvas.create_text(
+                    cursor_x + pad_x, y_mid, text=ref.name, anchor="w",
+                    fill=fg, font=self._badge_font,
+                )
+                cursor_x += badge_w + 6
+
+            subject = commit.subject.replace("\n", " ")
+            self._canvas.create_text(
+                cursor_x, y_mid, text=subject, anchor="w",
+                fill=_INK, font=self._body_font,
+            )
+            cursor_x += self._body_font.measure(subject) + 12
+
+            meta = f"{commit.author}  {commit.authored_date}".strip()
+            if meta:
+                self._canvas.create_text(
+                    cursor_x, y_mid, text=meta, anchor="w",
+                    fill=_MUTED, font=self._body_font,
+                )
+                cursor_x += self._body_font.measure(meta) + 16
+
+            max_x = max(max_x, int(cursor_x))
+
+        self._content_width = max_x
+        for rect_id in self._row_rects.values():
+            x0, y0, _x1, y1 = self._canvas.coords(rect_id)
+            self._canvas.coords(rect_id, x0, y0, max_x, y1)
+
+        total_height = len(layout.rows) * row_height
+        self._canvas.configure(scrollregion=(0, 0, max_x, total_height))
 
 
 class CloneDialog(tk.Toplevel):
@@ -136,25 +379,27 @@ class GitView:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("PyGit")
-        self.root.geometry("1180x760")
-        self.root.minsize(900, 620)
+        self.root.geometry("1220x780")
+        self.root.minsize(920, 640)
         self.root.configure(background=_BACKGROUND)
         self._snapshot: RepositoryState | None = None
         self._busy = False
         self._changes_by_row: dict[str, Change] = {}
+        self._actions: ViewActions | None = None
         self._repository_label = tk.StringVar(root, "リポジトリ未選択")
         self._branch_label = tk.StringVar(root)
         self._path_label = tk.StringVar(root, "ローカルリポジトリを開くか、クローンしてください。")
         self._change_label = tk.StringVar(root)
         self._diff_title = tk.StringVar(root, "差分")
         self._status = tk.StringVar(root, "準備完了")
+        self._graph_scope = tk.StringVar(root, "all")
 
         self._configure_styles()
         self._build_header()
         self._build_workspace()
         self._build_footer()
         self._update_controls()
-        self.show_diff(None, "変更ファイルを選択すると、ここに差分が表示されます。")
+        self.show_diff(None, "変更ファイルまたはコミットを選択すると、ここに差分が表示されます。")
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -168,13 +413,17 @@ class GitView:
         style.configure("Muted.TLabel", foreground=_MUTED)
         style.configure("Branch.TLabel", foreground=_ACCENT, font=("TkDefaultFont", 10, "bold"))
         style.configure("Status.TLabel", background=_BACKGROUND, foreground=_MUTED)
-        style.configure("TButton", background="#f3f6fc", bordercolor=_BORDER, padding=(11, 6))
+        style.configure("Surface.TRadiobutton", background=_SURFACE, foreground=_INK)
+        style.configure("TButton", background="#f3f6fc", bordercolor=_BORDER, padding=(10, 6))
         style.map("TButton", background=[("active", "#e4edfc")])
         style.configure("Accent.TButton", background=_ACCENT, foreground="#ffffff", bordercolor=_ACCENT)
-        style.map("Accent.TButton", background=[("disabled", "#e5ebf3"), ("active", "#19438f")],
-                  foreground=[("disabled", "#677990"), ("!disabled", "#ffffff")])
+        style.map(
+            "Accent.TButton",
+            background=[("disabled", "#e5ebf3"), ("active", "#19438f")],
+            foreground=[("disabled", "#677990"), ("!disabled", "#ffffff")],
+        )
         style.configure("Treeview", rowheight=27, background=_SURFACE, fieldbackground=_SURFACE, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#dbe8fe")], foreground=[("selected", _INK)])
+        style.map("Treeview", background=[("selected", _SELECT_BG)], foreground=[("selected", _INK)])
         style.configure("Treeview.Heading", padding=(6, 4), font=("TkDefaultFont", 9, "bold"))
 
     def _build_header(self) -> None:
@@ -204,26 +453,44 @@ class GitView:
 
         panels = ttk.Panedwindow(workspace, orient=tk.HORIZONTAL)
         panels.pack(fill=tk.BOTH, expand=True)
-        changes = ttk.Frame(panels, padding=12, style="Card.TFrame", width=295)
+        changes = ttk.Frame(panels, padding=12, style="Card.TFrame", width=310)
         detail = ttk.Panedwindow(panels, orient=tk.VERTICAL)
         panels.add(changes, weight=1)
         panels.add(detail, weight=3)
         self._build_changes(changes)
         self._build_diff(detail)
-        self._build_commit_and_history(detail)
+        self._build_commit_and_graph(detail)
 
     def _build_changes(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text="変更ファイル", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(parent, textvariable=self._change_label, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(3, 8))
-        self._files = ttk.Treeview(parent, show="tree", selectmode="browse", height=9)
-        self._files.column("#0", width=275, minwidth=260)
+        self._files = ttk.Treeview(parent, show="tree", selectmode="extended", height=9)
+        self._files.column("#0", width=285, minwidth=240)
         self._files.tag_configure("group", foreground=_ACCENT, font=("TkDefaultFont", 10, "bold"))
         self._files.grid(row=2, column=0, sticky="nsew")
         vertical = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=self._files.yview)
         self._files.configure(yscrollcommand=vertical.set)
         vertical.grid(row=2, column=1, sticky="ns")
-        self._stage = ttk.Button(parent, text="すべてステージ")
-        self._stage.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+
+        buttons = ttk.Frame(parent, style="Surface.TFrame")
+        buttons.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
+
+        self._stage_selected = ttk.Button(buttons, text="選択をステージ")
+        self._stage_all = ttk.Button(buttons, text="すべてステージ")
+        self._unstage_selected = ttk.Button(buttons, text="選択を解除")
+        self._unstage_all = ttk.Button(buttons, text="すべて解除")
+
+        self._stage_selected.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 6))
+        self._stage_all.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 6))
+        self._unstage_selected.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+        self._unstage_all.grid(row=1, column=1, sticky="ew", padx=(4, 0))
+
+        self._file_menu = tk.Menu(self.root, tearoff=0)
+        self._file_menu.add_command(label="選択をステージ")
+        self._file_menu.add_command(label="選択を解除")
+
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(2, weight=1)
 
@@ -239,13 +506,13 @@ class GitView:
         self._diff.tag_configure("addition", foreground="#146336", background="#e2f6e8")
         self._diff.tag_configure("deletion", foreground="#98272c", background="#fce7e8")
 
-    def _build_commit_and_history(self, parent: ttk.Panedwindow) -> None:
+    def _build_commit_and_graph(self, parent: ttk.Panedwindow) -> None:
         lower = ttk.Panedwindow(parent, orient=tk.HORIZONTAL)
-        parent.add(lower, weight=1)
+        parent.add(lower, weight=2)
         commit = ttk.Frame(lower, padding=12, style="Card.TFrame")
-        history = ttk.Frame(lower, padding=12, style="Card.TFrame")
+        graph_card = ttk.Frame(lower, padding=12, style="Card.TFrame")
         lower.add(commit, weight=2)
-        lower.add(history, weight=3)
+        lower.add(graph_card, weight=4)
 
         ttk.Label(commit, text="コミットメッセージ", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
         self._commit = ttk.Button(commit, text="コミット", style="Accent.TButton")
@@ -254,17 +521,24 @@ class GitView:
         editor.pack(fill=tk.BOTH, expand=True)
         self._message = _scrollable_text(editor, font=_FONT, wrap=tk.WORD, height=3, width=25, undo=True)
 
-        ttk.Label(history, text="最近のコミット", style="Title.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 8))
-        self._history = ttk.Treeview(history, columns=("hash", "subject", "author"), show="headings", height=4)
-        for key, label, width in (("hash", "ハッシュ", 75), ("subject", "メッセージ", 210), ("author", "作成者", 90)):
-            self._history.heading(key, text=label, anchor="w")
-            self._history.column(key, width=width, minwidth=55, stretch=key == "subject")
-        self._history.grid(row=1, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(history, orient=tk.VERTICAL, command=self._history.yview)
-        self._history.configure(yscrollcommand=scrollbar.set)
-        scrollbar.grid(row=1, column=1, sticky="ns")
-        history.columnconfigure(0, weight=1)
-        history.rowconfigure(1, weight=1)
+        header = ttk.Frame(graph_card, style="Surface.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(header, text="コミットグラフ", style="Title.TLabel").pack(side=tk.LEFT)
+        self._scope_current = ttk.Radiobutton(
+            header, text="現在のブランチ", value="current",
+            variable=self._graph_scope, style="Surface.TRadiobutton",
+        )
+        self._scope_all = ttk.Radiobutton(
+            header, text="全ブランチ", value="all",
+            variable=self._graph_scope, style="Surface.TRadiobutton",
+        )
+        self._scope_current.pack(side=tk.RIGHT)
+        self._scope_all.pack(side=tk.RIGHT, padx=(0, 10))
+
+        self._graph = CommitGraphCanvas(graph_card)
+        self._graph.grid(row=1, column=0, sticky="nsew")
+        graph_card.columnconfigure(0, weight=1)
+        graph_card.rowconfigure(1, weight=1)
 
     def _build_footer(self) -> None:
         footer = ttk.Frame(self.root, padding=(19, 7))
@@ -273,15 +547,57 @@ class GitView:
         self._progress = ttk.Progressbar(footer, length=72, mode="indeterminate")
 
     def connect(self, actions: ViewActions) -> None:
+        self._actions = actions
         self._open.configure(command=actions.open_repository)
         self._clone.configure(command=actions.clone)
         self._refresh.configure(command=actions.refresh)
-        self._stage.configure(command=actions.stage_all)
+        self._stage_selected.configure(command=actions.stage_selected)
+        self._stage_all.configure(command=actions.stage_all)
+        self._unstage_selected.configure(command=actions.unstage_selected)
+        self._unstage_all.configure(command=actions.unstage_all)
         self._commit.configure(command=actions.commit)
         self._push.configure(command=actions.push)
         self._pull.configure(command=actions.pull)
+        self._scope_all.configure(command=actions.toggle_graph_scope)
+        self._scope_current.configure(command=actions.toggle_graph_scope)
+        self._file_menu.entryconfigure(0, command=actions.stage_selected)
+        self._file_menu.entryconfigure(1, command=actions.unstage_selected)
         self._files.bind("<<TreeviewSelect>>", lambda _event: actions.select_change())
+        self._files.bind("<Double-1>", self._handle_file_double_click)
+        self._files.bind("<Button-3>", self._handle_file_context_menu)
+        self._graph.set_on_select(actions.select_commit)
         self.root.protocol("WM_DELETE_WINDOW", actions.close)
+
+    def _handle_file_double_click(self, event: tk.Event) -> None:
+        if self._busy or self._actions is None:
+            return
+        row = self._files.identify_row(event.y)
+        change = self._changes_by_row.get(row)
+        if change is None:
+            return
+        self._files.selection_set(row)
+        if change.kind is ChangeKind.STAGED:
+            self._actions.unstage_selected()
+        else:
+            self._actions.stage_selected()
+
+    def _handle_file_context_menu(self, event: tk.Event) -> None:
+        if self._busy or self._actions is None:
+            return
+        row = self._files.identify_row(event.y)
+        if row in self._changes_by_row and row not in self._files.selection():
+            self._files.selection_set(row)
+        changes = self.selected_changes()
+        if not changes:
+            return
+        can_stage = any(change.kind is not ChangeKind.STAGED for change in changes)
+        can_unstage = any(change.kind is ChangeKind.STAGED for change in changes)
+        self._file_menu.entryconfigure(0, state=tk.NORMAL if can_stage else tk.DISABLED)
+        self._file_menu.entryconfigure(1, state=tk.NORMAL if can_unstage else tk.DISABLED)
+        try:
+            self._file_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._file_menu.grab_release()
 
     def ask_repository(self) -> str:
         return filedialog.askdirectory(parent=self.root, title="Gitリポジトリを選択", mustexist=True)
@@ -289,9 +605,13 @@ class GitView:
     def ask_clone(self, submit: Callable[[str, str, str], None]) -> None:
         CloneDialog(self.root, submit)
 
+    def graph_all_branches(self) -> bool:
+        return self._graph_scope.get() == "all"
+
     def show_repository(self, snapshot: RepositoryState, preserve_selection: bool) -> None:
-        selected = self.selected_change() if preserve_selection else None
+        selected = set(self.selected_changes()) if preserve_selection else set()
         self._snapshot = snapshot
+        self._graph_scope.set("all" if snapshot.graph_all_branches else "current")
         self._repository_label.set(snapshot.path.name or str(snapshot.path))
         self._path_label.set(str(snapshot.path))
         self._branch_label.set(snapshot.branch if snapshot.has_head else f"{snapshot.branch}（コミット前）")
@@ -299,9 +619,10 @@ class GitView:
         self._change_label.set(f"{count} ファイル" if count else "作業ツリーに変更はありません")
         self._files.delete(*self._files.get_children())
         self._changes_by_row.clear()
-        groups = {}
+        groups: dict[ChangeKind, list[Change]] = {}
         for change in snapshot.changes:
             groups.setdefault(change.kind, []).append(change)
+        restored_rows: list[str] = []
         for kind, title in _GROUP_LABELS.items():
             changes = groups.get(kind, [])
             if changes:
@@ -313,23 +634,44 @@ class GitView:
                     label = _CHANGE_LABELS.get(change.code)
                     row = self._files.insert(group, tk.END, text=f"{label}  {name}" if label else name)
                     self._changes_by_row[row] = change
-                    if change == selected:
-                        self._files.selection_set(row)
-                        self._files.see(row)
+                    if change in selected:
+                        restored_rows.append(row)
+        if restored_rows:
+            self._files.selection_set(restored_rows)
+            self._files.see(restored_rows[0])
 
-        self._history.delete(*self._history.get_children())
-        if not snapshot.commits:
-            self._history.insert("", tk.END, values=("", "コミットはまだありません", ""))
-        for commit in snapshot.commits:
-            self._history.insert("", tk.END, values=(commit.short_id, commit.subject, commit.author))
+        self._graph.set_commits(snapshot.commits, preserve_selection)
         self._update_controls()
 
-    def selected_change(self) -> Change | None:
-        selection = self._files.selection()
-        return self._changes_by_row.get(selection[0]) if selection else None
+    def selected_changes(self) -> tuple[Change, ...]:
+        return tuple(
+            self._changes_by_row[row]
+            for row in self._files.selection()
+            if row in self._changes_by_row
+        )
+
+    def selected_commit(self) -> CommitSummary | None:
+        return self._graph.selected_commit()
+
+    def clear_file_selection(self) -> None:
+        if self._files.selection():
+            self._files.selection_remove(*self._files.selection())
+        self._update_controls()
+
+    def clear_commit_selection(self) -> None:
+        self._graph.clear_selection()
+
+    def update_selection_controls(self) -> None:
+        self._update_controls()
 
     def show_diff(self, change: Change | None, content: str) -> None:
         title = f"{_GROUP_LABELS[change.kind]}  /  {_display_path(change.path)}" if change else "差分"
+        self.show_text_diff(title, content)
+
+    def show_commit_diff(self, commit: CommitSummary, content: str) -> None:
+        self.show_text_diff(f"コミット  {commit.short_id}  /  {commit.subject}", content)
+
+    def show_text_diff(self, title: str, content: str) -> None:
         self._diff_title.set(title)
         self._diff.configure(state=tk.NORMAL)
         self._diff.delete("1.0", tk.END)
@@ -358,15 +700,25 @@ class GitView:
 
     def _update_controls(self) -> None:
         snapshot = self._snapshot
-        has_unstaged = snapshot and any(change.kind != ChangeKind.STAGED for change in snapshot.changes)
+        selected = self.selected_changes()
+        can_stage_selected = bool(snapshot and any(change.kind is not ChangeKind.STAGED for change in selected))
+        can_unstage_selected = bool(snapshot and any(change.kind is ChangeKind.STAGED for change in selected))
         states = (
-            (self._open, True), (self._clone, True), (self._refresh, snapshot),
-            (self._stage, has_unstaged), (self._commit, snapshot and snapshot.can_commit),
-            (self._pull, snapshot and snapshot.has_remote),
-            (self._push, snapshot and snapshot.has_remote and snapshot.has_head),
+            (self._open, True),
+            (self._clone, True),
+            (self._refresh, bool(snapshot)),
+            (self._stage_selected, can_stage_selected),
+            (self._stage_all, bool(snapshot and snapshot.has_unstaged)),
+            (self._unstage_selected, can_unstage_selected),
+            (self._unstage_all, bool(snapshot and snapshot.has_staged)),
+            (self._commit, bool(snapshot and snapshot.can_commit)),
+            (self._pull, bool(snapshot and snapshot.has_remote)),
+            (self._push, bool(snapshot and snapshot.has_remote and snapshot.has_head)),
+            (self._scope_all, bool(snapshot)),
+            (self._scope_current, bool(snapshot)),
         )
-        for button, enabled in states:
-            button.state(("!disabled",) if enabled and not self._busy else ("disabled",))
+        for widget, enabled in states:
+            widget.state(("!disabled",) if enabled and not self._busy else ("disabled",))
         self._message.configure(state=tk.NORMAL if snapshot and not self._busy else tk.DISABLED)
 
     def set_status(self, message: str) -> None:

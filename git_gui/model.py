@@ -1,6 +1,7 @@
 """Git operations and data shared by the controller and view."""
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -17,6 +18,13 @@ class ChangeKind(Enum):
     CONFLICT = "conflict"
 
 
+class RefKind(Enum):
+    HEAD = "head"
+    LOCAL_BRANCH = "local"
+    REMOTE_BRANCH = "remote"
+    TAG = "tag"
+
+
 @dataclass(frozen=True)
 class Change:
     kind: ChangeKind
@@ -26,10 +34,21 @@ class Change:
 
 
 @dataclass(frozen=True)
+class CommitRef:
+    name: str
+    kind: RefKind
+
+
+@dataclass(frozen=True)
 class CommitSummary:
+    commit_id: str
     short_id: str
+    parents: tuple[str, ...]
     subject: str
     author: str
+    authored_date: str
+    refs: tuple[CommitRef, ...] = ()
+    is_head: bool = False
 
 
 @dataclass(frozen=True)
@@ -40,17 +59,106 @@ class RepositoryState:
     has_remote: bool
     changes: tuple[Change, ...]
     commits: tuple[CommitSummary, ...]
+    graph_all_branches: bool = True
 
     @property
     def can_commit(self) -> bool:
         kinds = {change.kind for change in self.changes}
         return ChangeKind.STAGED in kinds and ChangeKind.CONFLICT not in kinds
 
+    @property
+    def has_staged(self) -> bool:
+        return any(change.kind is ChangeKind.STAGED for change in self.changes)
+
+    @property
+    def has_unstaged(self) -> bool:
+        return any(change.kind is not ChangeKind.STAGED for change in self.changes)
+
 
 _CONFLICT_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 _DIFF_LIMIT = 96 * 1024
+_DEFAULT_MAX_COMMITS = 100
 _REMOTE_ENV = {"GIT_TERMINAL_PROMPT": "0"}
 _PATHSPEC_ENV = {"GIT_LITERAL_PATHSPECS": "1"}
+_LOG_FORMAT = "%x1e%H%x00%h%x00%P%x00%an%x00%ad%x00%s%x00%D"
+
+
+def _parse_refs(decorations: str) -> tuple[tuple[CommitRef, ...], bool]:
+    if not decorations.strip():
+        return (), False
+    refs: list[CommitRef] = []
+    is_head = False
+    for raw in decorations.split(","):
+        token = raw.strip()
+        if not token or token == "refs/stash":
+            continue
+        if token.startswith("HEAD -> "):
+            is_head = True
+            target = token.removeprefix("HEAD -> ").removeprefix("refs/heads/")
+            refs.append(CommitRef(f"HEAD → {target}", RefKind.HEAD))
+        elif token == "HEAD":
+            is_head = True
+            refs.append(CommitRef("HEAD", RefKind.HEAD))
+        elif token.startswith("tag: "):
+            name = token.removeprefix("tag: ").removeprefix("refs/tags/")
+            refs.append(CommitRef(name, RefKind.TAG))
+        elif token.startswith("refs/heads/"):
+            refs.append(CommitRef(token.removeprefix("refs/heads/"), RefKind.LOCAL_BRANCH))
+        elif token.startswith("refs/remotes/"):
+            refs.append(CommitRef(token.removeprefix("refs/remotes/"), RefKind.REMOTE_BRANCH))
+        else:
+            refs.append(CommitRef(token, RefKind.LOCAL_BRANCH))
+    return tuple(refs), is_head
+
+
+def _parse_commits(output: bytes) -> tuple[CommitSummary, ...]:
+    if not output:
+        return ()
+    text = output.decode("utf-8", errors="replace")
+    commits: list[CommitSummary] = []
+    for record in text.split("\x1e"):
+        record = record.strip("\r\n")
+        if not record:
+            continue
+        fields = record.split("\x00")
+        if len(fields) < 7:
+            continue
+        commit_id, short_id, parent_text, author, authored_date, subject, decorations = fields[:7]
+        parents = tuple(parent_text.split()) if parent_text else ()
+        refs, is_head = _parse_refs(decorations)
+        commits.append(
+            CommitSummary(
+                commit_id=commit_id,
+                short_id=short_id,
+                parents=parents,
+                subject=subject,
+                author=author,
+                authored_date=authored_date,
+                refs=refs,
+                is_head=is_head,
+            )
+        )
+    return tuple(commits)
+
+
+def _unique_paths(changes: Sequence[Change]) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for change in changes:
+        for candidate in (change.old_path, change.path):
+            if candidate is not None and candidate not in seen:
+                seen.add(candidate)
+                paths.append(candidate)
+    return paths
+
+
+def _format_diff_output(output: bytes) -> str:
+    if not output:
+        return "表示できる差分はありません。"
+    preview = output[:_DIFF_LIMIT].decode("utf-8", errors="replace")
+    if len(output) > _DIFF_LIMIT:
+        preview += "\n\n（先頭 96 KiB を表示しています）"
+    return preview
 
 
 def _parse_status(output: bytes) -> tuple[Change, ...]:
@@ -109,7 +217,9 @@ class GitRepository:
             raise ValueError("Windows で使用できるフォルダー名を入力してください。")
         return cls(Repo.clone_from(source, parent_path / name, env=_REMOTE_ENV))
 
-    def snapshot(self) -> RepositoryState:
+    def snapshot(
+        self, *, all_branches: bool = True, max_commits: int = _DEFAULT_MAX_COMMITS
+    ) -> RepositoryState:
         head = self._repo.head
         has_head = head.is_valid()
         if head.is_detached:
@@ -121,14 +231,39 @@ class GitRepository:
             "--porcelain=v1", "-z", "--untracked-files=all", "--renames",
             stdout_as_string=False,
         )
-        commits = tuple(
-            CommitSummary(commit.hexsha[:7], commit.summary, str(commit.author))
-            for commit in self._repo.iter_commits(max_count=15)
-        ) if has_head else ()
+        commits = self._read_commits(
+            has_head=has_head, all_branches=all_branches, max_commits=max_commits
+        )
         return RepositoryState(
             self.path, branch, has_head, bool(self._repo.remotes),
-            _parse_status(status), commits,
+            _parse_status(status), commits, graph_all_branches=all_branches,
         )
+
+    def _read_commits(
+        self, *, has_head: bool, all_branches: bool, max_commits: int
+    ) -> tuple[CommitSummary, ...]:
+        if not all_branches and not has_head:
+            return ()
+        args = [
+            "--topo-order",
+            f"--max-count={max_commits}",
+            "--decorate=full",
+            "--date=short",
+            f"--format={_LOG_FORMAT}",
+        ]
+        if all_branches:
+            args.extend(["--branches", "--tags", "--remotes"])
+            if has_head:
+                args.append("HEAD")
+        else:
+            args.append("HEAD")
+
+        status, output, _stderr = self._repo.git.log(
+            *args, with_extended_output=True, with_exceptions=False, stdout_as_string=False
+        )
+        if status != 0 or not output:
+            return ()
+        return _parse_commits(output)
 
     def diff(self, change: Change) -> str:
         options = ["--no-color", "--no-ext-diff", "--no-textconv"]
@@ -154,15 +289,40 @@ class GitRepository:
                 *options, "--", *paths, env=_PATHSPEC_ENV, stdout_as_string=False,
             )
 
-        if not output:
-            return "表示できる差分はありません。"
-        preview = output[:_DIFF_LIMIT].decode("utf-8", errors="replace")
-        if len(output) > _DIFF_LIMIT:
-            preview += "\n\n（先頭 96 KiB を表示しています）"
-        return preview
+        return _format_diff_output(output)
+
+    def commit_diff(self, commit_id: str) -> str:
+        output = self._repo.git.show(
+            "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames",
+            "--stat", "--patch", commit_id,
+            stdout_as_string=False,
+        )
+        return _format_diff_output(output)
+
+    def stage_changes(self, changes: Sequence[Change]) -> None:
+        targets = [change for change in changes if change.kind is not ChangeKind.STAGED]
+        paths = _unique_paths(targets)
+        if paths:
+            self._repo.git.add("--", *paths, env=_PATHSPEC_ENV)
 
     def stage_all(self) -> None:
         self._repo.git.add("--all")
+
+    def unstage_changes(self, changes: Sequence[Change]) -> None:
+        targets = [change for change in changes if change.kind is ChangeKind.STAGED]
+        paths = _unique_paths(targets)
+        if not paths:
+            return
+        if self._repo.head.is_valid():
+            self._repo.git.reset("HEAD", "--", *paths, env=_PATHSPEC_ENV)
+        else:
+            self._repo.git.rm("--cached", "--ignore-unmatch", "--", *paths, env=_PATHSPEC_ENV)
+
+    def unstage_all(self) -> None:
+        if self._repo.head.is_valid():
+            self._repo.git.reset()
+        else:
+            self._repo.git.read_tree("--empty")
 
     def commit(self, message: str) -> None:
         self._repo.git.commit("-m", message)
