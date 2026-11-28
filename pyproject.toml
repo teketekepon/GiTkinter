@@ -1,0 +1,10 @@
+[project]
+name = "pygit"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "gitpython>=3.2.1",
+]
+
+[tool.uv]
+cache-dir = ".uv/cache"
