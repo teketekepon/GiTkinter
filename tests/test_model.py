@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from git import Repo
+from git.exc import GitCommandError
 
 from git_gui.model import Change, ChangeKind, GitRepository, RefKind
 
@@ -200,3 +201,83 @@ class RepositoryDiffTests(unittest.TestCase):
         diff = self.repository.commit_diff(feature_commit.commit_id)
         self.assertIn("Feature commit", diff)
         self.assertIn("+feature work", diff)
+
+    def test_create_and_switch_local_and_remote_branches(self) -> None:
+        (self.path / "app.txt").write_text("main v1\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Initial commit")
+
+        self.repository.create_branch("feature")
+        self.assertEqual(self.repository.snapshot().branch, "feature")
+        (self.path / "app.txt").write_text("feature v2\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Feature change")
+
+        # Uncommitted conflicting change blocks switch and keeps current branch.
+        (self.path / "app.txt").write_text("dirty conflict\n", encoding="utf-8")
+        main_branch = next(b for b in self.repository.snapshot().branches if b.name == "main")
+        with self.assertRaises(GitCommandError):
+            self.repository.switch_branch(main_branch)
+        self.assertEqual(self.repository.snapshot().branch, "feature")
+
+        # Restore working tree and switch back to main.
+        (self.path / "app.txt").write_text("feature v2\n", encoding="utf-8")
+        self.repository.switch_branch(main_branch)
+        self.assertEqual(self.repository.snapshot().branch, "main")
+
+        # Create a remote tracking ref and verify checkout creates a local tracking branch.
+        self.git.remote("add", "origin", "https://example.invalid/repo.git")
+        feature_sha = self.git.rev_parse("feature").strip()
+        self.git.update_ref("refs/remotes/origin/remote-feature", feature_sha)
+        remote_feature = next(
+            b for b in self.repository.snapshot().branches
+            if b.is_remote and b.name == "origin/remote-feature"
+        )
+        self.repository.switch_branch(remote_feature)
+        after_remote = self.repository.snapshot()
+        self.assertEqual(after_remote.branch, "remote-feature")
+        self.assertTrue(
+            any(not b.is_remote and b.name == "remote-feature" and b.is_current for b in after_remote.branches)
+        )
+
+    def test_worktree_add_list_branch_usage_and_remove_with_force(self) -> None:
+        (self.path / "file.txt").write_text("base\n", encoding="utf-8")
+        self.repository.stage_all()
+        self.repository.commit("Initial commit")
+        self.git.branch("existing-branch")
+
+        wt_parent = Path(self.enterContext(TemporaryDirectory()))
+        wt_new = self.repository.add_worktree(
+            str(wt_parent), "wt-new", branch="wt-branch", create_branch=True
+        )
+        wt_existing = self.repository.add_worktree(
+            str(wt_parent), "wt-existing", branch="existing-branch", create_branch=False
+        )
+
+        state = self.repository.snapshot()
+        self.assertEqual(len(state.worktrees), 3)
+        main_wt = next(wt for wt in state.worktrees if wt.is_main)
+        new_wt = next(wt for wt in state.worktrees if wt.branch == "wt-branch")
+        existing_wt = next(wt for wt in state.worktrees if wt.branch == "existing-branch")
+        self.assertTrue(main_wt.is_current)
+        self.assertFalse(main_wt.can_remove)
+        self.assertTrue(new_wt.can_remove)
+        self.assertTrue(existing_wt.can_remove)
+
+        # Branch checked out in another worktree reports its worktree_path.
+        wt_branch_info = next(b for b in state.branches if b.name == "wt-branch")
+        self.assertEqual(wt_branch_info.worktree_path, wt_new.resolve())
+
+        # Clean worktree removes normally.
+        self.repository.remove_worktree(wt_existing, force=False)
+        self.assertFalse(wt_existing.exists())
+
+        # Dirty worktree fails normal remove and succeeds with force=True.
+        (wt_new / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+        with self.assertRaises(GitCommandError):
+            self.repository.remove_worktree(wt_new, force=False)
+        self.assertTrue(wt_new.exists())
+
+        self.repository.remove_worktree(wt_new, force=True)
+        self.assertFalse(wt_new.exists())
+        self.assertEqual(len(self.repository.snapshot().worktrees), 1)

@@ -4,10 +4,11 @@ import tkinter as tk
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
+from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from .graph import GRAPH_PALETTE, build_graph_layout
-from .model import Change, ChangeKind, CommitSummary, RefKind, RepositoryState
+from .model import BranchInfo, Change, ChangeKind, CommitSummary, RefKind, RepositoryState, WorktreeInfo
 
 
 _BACKGROUND = "#edf1f6"
@@ -40,6 +41,10 @@ class ViewActions:
     open_repository: Callable[[], None]
     clone: Callable[[], None]
     refresh: Callable[[], None]
+    switch_branch: Callable[[BranchInfo], None]
+    create_branch: Callable[[], None]
+    switch_worktree: Callable[[Path], None]
+    manage_worktrees: Callable[[], None]
     stage_selected: Callable[[], None]
     stage_all: Callable[[], None]
     unstage_selected: Callable[[], None]
@@ -375,6 +380,269 @@ class CloneDialog(tk.Toplevel):
         submit(source, parent, name)
 
 
+class CreateBranchDialog(tk.Toplevel):
+    _HEAD_OPTION = "現在の HEAD"
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        snapshot: RepositoryState,
+        submit: Callable[[str, str], None],
+    ):
+        super().__init__(parent, padx=16, pady=14, background=_SURFACE)
+        self.title("新規ブランチを作成")
+        self.transient(parent)
+        self.resizable(True, False)
+        self.columnconfigure(1, weight=1)
+
+        self._branch_name = tk.StringVar(self)
+        self._start = tk.StringVar(self, self._HEAD_OPTION)
+
+        ttk.Label(self, text="新しいブランチ名").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
+        name_entry = ttk.Entry(self, textvariable=self._branch_name, width=38)
+        name_entry.grid(row=0, column=1, sticky="ew", pady=6)
+        name_entry.focus_set()
+
+        start_options = [self._HEAD_OPTION, *(branch.name for branch in snapshot.branches)]
+        ttk.Label(self, text="分岐元").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Combobox(
+            self, textvariable=self._start, values=start_options, state="readonly", width=36,
+        ).grid(row=1, column=1, sticky="ew", pady=6)
+
+        buttons = ttk.Frame(self, style="Surface.TFrame")
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="キャンセル", command=self.destroy).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            buttons, text="作成して切り替え", style="Accent.TButton",
+            command=lambda: self._submit(submit),
+        ).pack(side=tk.LEFT)
+        self.bind("<Return>", lambda _event: self._submit(submit))
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.grab_set()
+
+    def _submit(self, submit: Callable[[str, str], None]) -> None:
+        name = self._branch_name.get().strip()
+        if not name:
+            messagebox.showwarning("入力が必要です", "ブランチ名を入力してください。", parent=self)
+            return
+        start = self._start.get().strip()
+        start_point = "" if start == self._HEAD_OPTION else start
+        self.destroy()
+        submit(name, start_point)
+
+
+class WorktreeDialog(tk.Toplevel):
+    def __init__(
+        self,
+        parent: tk.Tk,
+        snapshot: RepositoryState,
+        on_switch: Callable[[Path], None],
+        on_add: Callable[[str, str, str, bool], None],
+        on_remove: Callable[[Path, bool], None],
+    ):
+        super().__init__(parent, padx=16, pady=14, background=_SURFACE)
+        self.title("Worktree 管理")
+        self.transient(parent)
+        self.geometry("760x520")
+        self.minsize(640, 460)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        self._on_switch = on_switch
+        self._on_add = on_add
+        self._on_remove = on_remove
+        self._worktrees_by_row: dict[str, WorktreeInfo] = {}
+        self._force_remove = tk.BooleanVar(self, False)
+
+        ttk.Label(self, text="Worktree 一覧", style="Title.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 6))
+
+        list_frame = ttk.Frame(self, style="Surface.TFrame")
+        list_frame.grid(row=1, column=0, sticky="nsew")
+        list_frame.columnconfigure(0, weight=1)
+        list_frame.rowconfigure(0, weight=1)
+
+        self._tree = ttk.Treeview(
+            list_frame,
+            columns=("name", "branch", "status", "path"),
+            show="headings",
+            selectmode="browse",
+            height=6,
+        )
+        for key, heading, width, stretch in (
+            ("name", "フォルダー", 130, False),
+            ("branch", "ブランチ", 150, False),
+            ("status", "状態", 120, False),
+            ("path", "パス", 280, True),
+        ):
+            self._tree.heading(key, text=heading, anchor="w")
+            self._tree.column(key, width=width, minwidth=80, stretch=stretch)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        vscroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self._tree.yview)
+        self._tree.configure(yscrollcommand=vscroll.set)
+        vscroll.grid(row=0, column=1, sticky="ns")
+
+        for wt in snapshot.worktrees:
+            flags = []
+            if wt.is_main:
+                flags.append("メイン")
+            if wt.is_current:
+                flags.append("現在")
+            if wt.is_locked:
+                flags.append("ロック")
+            if wt.is_prunable:
+                flags.append("消失")
+            row = self._tree.insert(
+                "", tk.END,
+                values=(wt.path.name or str(wt.path), wt.display_branch, " / ".join(flags) or "リンク", str(wt.path)),
+            )
+            self._worktrees_by_row[row] = wt
+
+        actions = ttk.Frame(self, style="Surface.TFrame")
+        actions.grid(row=2, column=0, sticky="ew", pady=(8, 12))
+        self._switch_btn = ttk.Button(actions, text="この Worktree に切替", command=self._handle_switch)
+        self._remove_btn = ttk.Button(actions, text="選択を削除", command=self._handle_remove)
+        self._force_check = ttk.Checkbutton(
+            actions, text="未コミット変更を破棄して強制削除 (--force)",
+            variable=self._force_remove, style="Surface.TCheckbutton",
+        )
+        self._switch_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._remove_btn.pack(side=tk.LEFT, padx=(0, 12))
+        self._force_check.pack(side=tk.LEFT)
+
+        ttk.Separator(self, orient=tk.HORIZONTAL).grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(self, text="新規 Worktree を作成", style="Title.TLabel").grid(row=4, column=0, sticky="w", pady=(0, 6))
+
+        form = ttk.Frame(self, style="Surface.TFrame")
+        form.grid(row=5, column=0, sticky="ew")
+        form.columnconfigure(1, weight=1)
+
+        self._parent_dir = tk.StringVar(self, str(snapshot.path.parent))
+        self._folder_name = tk.StringVar(self)
+        self._mode = tk.StringVar(self, "new")
+        self._new_branch = tk.StringVar(self)
+
+        available_branches = [
+            branch.name
+            for branch in snapshot.branches
+            if branch.is_remote or (not branch.is_current and branch.worktree_path is None)
+        ]
+        self._existing_branch = tk.StringVar(self, available_branches[0] if available_branches else "")
+
+        ttk.Label(form, text="保存先の親フォルダー").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=4)
+        ttk.Entry(form, textvariable=self._parent_dir).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Button(form, text="参照…", command=self._browse).grid(row=0, column=2, padx=(8, 0), pady=4)
+
+        ttk.Label(form, text="フォルダー名").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=4)
+        ttk.Entry(form, textvariable=self._folder_name).grid(row=1, column=1, columnspan=2, sticky="ew", pady=4)
+
+        mode_row = ttk.Frame(form, style="Surface.TFrame")
+        mode_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 4))
+        ttk.Radiobutton(
+            mode_row, text="新規ブランチを作成", value="new",
+            variable=self._mode, command=self._sync_mode, style="Surface.TRadiobutton",
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        self._existing_radio = ttk.Radiobutton(
+            mode_row, text="既存ブランチを割り当て", value="existing",
+            variable=self._mode, command=self._sync_mode, style="Surface.TRadiobutton",
+        )
+        self._existing_radio.pack(side=tk.LEFT)
+        if not available_branches:
+            self._existing_radio.state(("disabled",))
+
+        ttk.Label(form, text="新規ブランチ名").grid(row=3, column=0, sticky="w", padx=(0, 12), pady=4)
+        self._new_branch_entry = ttk.Entry(form, textvariable=self._new_branch)
+        self._new_branch_entry.grid(row=3, column=1, columnspan=2, sticky="ew", pady=4)
+
+        ttk.Label(form, text="既存ブランチ").grid(row=4, column=0, sticky="w", padx=(0, 12), pady=4)
+        self._existing_combo = ttk.Combobox(
+            form, textvariable=self._existing_branch, values=available_branches, state="readonly",
+        )
+        self._existing_combo.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+
+        footer = ttk.Frame(self, style="Surface.TFrame")
+        footer.grid(row=6, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(footer, text="閉じる", command=self.destroy).pack(side=tk.LEFT, padx=(0, 8))
+        self._add_btn = ttk.Button(
+            footer, text="作成して切り替え", style="Accent.TButton", command=self._handle_add,
+        )
+        self._add_btn.pack(side=tk.LEFT)
+        if not snapshot.has_head:
+            self._add_btn.state(("disabled",))
+
+        self._tree.bind("<<TreeviewSelect>>", lambda _event: self._sync_selection())
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self._sync_selection()
+        self._sync_mode()
+        self.grab_set()
+
+    def _selected_worktree(self) -> WorktreeInfo | None:
+        selection = self._tree.selection()
+        return self._worktrees_by_row.get(selection[0]) if selection else None
+
+    def _sync_selection(self) -> None:
+        wt = self._selected_worktree()
+        can_switch = bool(wt and not wt.is_current and not wt.is_bare)
+        can_remove = bool(wt and wt.can_remove)
+        self._switch_btn.state(("!disabled",) if can_switch else ("disabled",))
+        self._remove_btn.state(("!disabled",) if can_remove else ("disabled",))
+
+    def _sync_mode(self) -> None:
+        is_new = self._mode.get() == "new"
+        self._new_branch_entry.state(("!disabled",) if is_new else ("disabled",))
+        self._existing_combo.configure(state="disabled" if is_new else "readonly")
+
+    def _browse(self) -> None:
+        path = filedialog.askdirectory(parent=self, title="保存先の親フォルダーを選択", mustexist=True)
+        if path:
+            self._parent_dir.set(path)
+
+    def _handle_switch(self) -> None:
+        wt = self._selected_worktree()
+        if wt is None or wt.is_current or wt.is_bare:
+            return
+        self.destroy()
+        self._on_switch(wt.path)
+
+    def _handle_remove(self) -> None:
+        wt = self._selected_worktree()
+        if wt is None or not wt.can_remove:
+            return
+        force = self._force_remove.get()
+        if force:
+            confirmed = messagebox.askyesno(
+                "Worktree の強制削除",
+                f"次の Worktree を強制削除（--force）します。\n未コミットの変更や未追跡ファイルはすべて失われます。\n\n"
+                f"パス: {wt.path}\nブランチ: {wt.display_branch}\n\n本当に削除しますか？",
+                icon="warning",
+                parent=self,
+            )
+        else:
+            confirmed = messagebox.askyesno(
+                "Worktree の削除",
+                f"次の Worktree を削除しますか？\n\nパス: {wt.path}\nブランチ: {wt.display_branch}",
+                parent=self,
+            )
+        if not confirmed:
+            return
+        self.destroy()
+        self._on_remove(wt.path, force)
+
+    def _handle_add(self) -> None:
+        parent_dir = self._parent_dir.get().strip()
+        folder = self._folder_name.get().strip()
+        create_new = self._mode.get() == "new"
+        branch = self._new_branch.get().strip() if create_new else self._existing_branch.get().strip()
+        if not parent_dir or not folder or not branch:
+            messagebox.showwarning(
+                "入力が必要です",
+                "親フォルダー・フォルダー名・ブランチ名を入力してください。",
+                parent=self,
+            )
+            return
+        self.destroy()
+        self._on_add(parent_dir, folder, branch, create_new)
+
+
 class GitView:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -385,9 +653,12 @@ class GitView:
         self._snapshot: RepositoryState | None = None
         self._busy = False
         self._changes_by_row: dict[str, Change] = {}
+        self._branch_choices: list[BranchInfo] = []
+        self._worktree_choices: list[WorktreeInfo] = []
         self._actions: ViewActions | None = None
         self._repository_label = tk.StringVar(root, "リポジトリ未選択")
-        self._branch_label = tk.StringVar(root)
+        self._branch_value = tk.StringVar(root)
+        self._worktree_value = tk.StringVar(root)
         self._path_label = tk.StringVar(root, "ローカルリポジトリを開くか、クローンしてください。")
         self._change_label = tk.StringVar(root)
         self._diff_title = tk.StringVar(root, "差分")
@@ -414,6 +685,7 @@ class GitView:
         style.configure("Branch.TLabel", foreground=_ACCENT, font=("TkDefaultFont", 10, "bold"))
         style.configure("Status.TLabel", background=_BACKGROUND, foreground=_MUTED)
         style.configure("Surface.TRadiobutton", background=_SURFACE, foreground=_INK)
+        style.configure("Surface.TCheckbutton", background=_SURFACE, foreground=_INK)
         style.configure("TButton", background="#f3f6fc", bordercolor=_BORDER, padding=(10, 6))
         style.map("TButton", background=[("active", "#e4edfc")])
         style.configure("Accent.TButton", background=_ACCENT, foreground="#ffffff", bordercolor=_ACCENT)
@@ -445,11 +717,29 @@ class GitView:
         workspace.pack(fill=tk.BOTH, expand=True)
         info = ttk.Frame(workspace, padding=(12, 8), style="Card.TFrame")
         info.pack(fill=tk.X, pady=(0, 9))
-        ttk.Label(info, textvariable=self._repository_label, style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(info, textvariable=self._branch_label, style="Branch.TLabel").grid(row=0, column=1, padx=12, sticky="w")
-        info.columnconfigure(2, weight=1)
+        top_row = ttk.Frame(info, style="Surface.TFrame")
+        top_row.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top_row, textvariable=self._repository_label, style="Title.TLabel").pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(top_row, text="ブランチ:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        self._branch_combo = ttk.Combobox(
+            top_row, textvariable=self._branch_value, state="disabled", width=26,
+        )
+        self._branch_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self._new_branch = ttk.Button(top_row, text="新規ブランチ…")
+        self._new_branch.pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(top_row, text="Worktree:", style="Muted.TLabel").pack(side=tk.LEFT, padx=(0, 4))
+        self._worktree_combo = ttk.Combobox(
+            top_row, textvariable=self._worktree_value, state="disabled", width=24,
+        )
+        self._worktree_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self._manage_worktrees = ttk.Button(top_row, text="管理…")
+        self._manage_worktrees.pack(side=tk.LEFT)
+
+        info.columnconfigure(0, weight=1)
         path = ttk.Label(info, textvariable=self._path_label, style="Muted.TLabel", width=1)
-        path.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        path.grid(row=1, column=0, sticky="ew", pady=(5, 0))
 
         panels = ttk.Panedwindow(workspace, orient=tk.HORIZONTAL)
         panels.pack(fill=tk.BOTH, expand=True)
@@ -551,6 +841,10 @@ class GitView:
         self._open.configure(command=actions.open_repository)
         self._clone.configure(command=actions.clone)
         self._refresh.configure(command=actions.refresh)
+        self._new_branch.configure(command=actions.create_branch)
+        self._manage_worktrees.configure(command=actions.manage_worktrees)
+        self._branch_combo.bind("<<ComboboxSelected>>", self._handle_branch_selected)
+        self._worktree_combo.bind("<<ComboboxSelected>>", self._handle_worktree_selected)
         self._stage_selected.configure(command=actions.stage_selected)
         self._stage_all.configure(command=actions.stage_all)
         self._unstage_selected.configure(command=actions.unstage_selected)
@@ -567,6 +861,20 @@ class GitView:
         self._files.bind("<Button-3>", self._handle_file_context_menu)
         self._graph.set_on_select(actions.select_commit)
         self.root.protocol("WM_DELETE_WINDOW", actions.close)
+
+    def _handle_branch_selected(self, _event: tk.Event) -> None:
+        if self._busy or self._actions is None:
+            return
+        index = self._branch_combo.current()
+        if 0 <= index < len(self._branch_choices):
+            self._actions.switch_branch(self._branch_choices[index])
+
+    def _handle_worktree_selected(self, _event: tk.Event) -> None:
+        if self._busy or self._actions is None:
+            return
+        index = self._worktree_combo.current()
+        if 0 <= index < len(self._worktree_choices):
+            self._actions.switch_worktree(self._worktree_choices[index].path)
 
     def _handle_file_double_click(self, event: tk.Event) -> None:
         if self._busy or self._actions is None:
@@ -605,8 +913,67 @@ class GitView:
     def ask_clone(self, submit: Callable[[str, str, str], None]) -> None:
         CloneDialog(self.root, submit)
 
+    def ask_create_branch(
+        self, snapshot: RepositoryState, submit: Callable[[str, str], None]
+    ) -> None:
+        CreateBranchDialog(self.root, snapshot, submit)
+
+    def ask_manage_worktrees(
+        self,
+        snapshot: RepositoryState,
+        on_switch: Callable[[Path], None],
+        on_add: Callable[[str, str, str, bool], None],
+        on_remove: Callable[[Path, bool], None],
+    ) -> None:
+        WorktreeDialog(self.root, snapshot, on_switch, on_add, on_remove)
+
+    def ask_confirm(self, title: str, message: str, *, warning: bool = False) -> bool:
+        return messagebox.askyesno(
+            title, message, icon="warning" if warning else "question", parent=self.root
+        )
+
     def graph_all_branches(self) -> bool:
         return self._graph_scope.get() == "all"
+
+    def sync_selectors(self) -> None:
+        snapshot = self._snapshot
+        if snapshot is None:
+            self._branch_choices = []
+            self._worktree_choices = []
+            self._branch_combo.configure(values=())
+            self._worktree_combo.configure(values=())
+            self._branch_value.set("")
+            self._worktree_value.set("")
+            return
+
+        self._branch_choices = list(snapshot.branches)
+        branch_labels: list[str] = []
+        current_branch_label = snapshot.branch if snapshot.has_head else f"{snapshot.branch}（コミット前）"
+        for branch in self._branch_choices:
+            if branch.is_remote:
+                label = f"{branch.name}（リモート）"
+            elif branch.worktree_path is not None:
+                wt_name = branch.worktree_path.name or str(branch.worktree_path)
+                label = f"{branch.name}（別 worktree: {wt_name}）"
+            else:
+                label = branch.name
+            branch_labels.append(label)
+            if branch.is_current:
+                current_branch_label = label
+        self._branch_combo.configure(values=branch_labels)
+        self._branch_value.set(current_branch_label)
+
+        self._worktree_choices = [wt for wt in snapshot.worktrees if not wt.is_bare]
+        wt_labels: list[str] = []
+        current_wt_label = snapshot.path.name or str(snapshot.path)
+        for wt in self._worktree_choices:
+            suffix = " [メイン]" if wt.is_main else ""
+            label = f"{wt.path.name or str(wt.path)} ({wt.display_branch}){suffix}"
+            wt_labels.append(label)
+            if wt.is_current:
+                current_wt_label = label
+        self._worktree_combo.configure(values=wt_labels)
+        self._worktree_value.set(current_wt_label)
 
     def show_repository(self, snapshot: RepositoryState, preserve_selection: bool) -> None:
         selected = set(self.selected_changes()) if preserve_selection else set()
@@ -614,7 +981,7 @@ class GitView:
         self._graph_scope.set("all" if snapshot.graph_all_branches else "current")
         self._repository_label.set(snapshot.path.name or str(snapshot.path))
         self._path_label.set(str(snapshot.path))
-        self._branch_label.set(snapshot.branch if snapshot.has_head else f"{snapshot.branch}（コミット前）")
+        self.sync_selectors()
         count = len({change.path for change in snapshot.changes})
         self._change_label.set(f"{count} ファイル" if count else "作業ツリーに変更はありません")
         self._files.delete(*self._files.get_children())
@@ -707,6 +1074,8 @@ class GitView:
             (self._open, True),
             (self._clone, True),
             (self._refresh, bool(snapshot)),
+            (self._new_branch, bool(snapshot and snapshot.has_head)),
+            (self._manage_worktrees, bool(snapshot)),
             (self._stage_selected, can_stage_selected),
             (self._stage_all, bool(snapshot and snapshot.has_unstaged)),
             (self._unstage_selected, can_unstage_selected),
@@ -719,6 +1088,10 @@ class GitView:
         )
         for widget, enabled in states:
             widget.state(("!disabled",) if enabled and not self._busy else ("disabled",))
+        branch_enabled = bool(snapshot and snapshot.has_head and self._branch_choices and not self._busy)
+        wt_enabled = bool(snapshot and len(self._worktree_choices) > 1 and not self._busy)
+        self._branch_combo.configure(state="readonly" if branch_enabled else "disabled")
+        self._worktree_combo.configure(state="readonly" if wt_enabled else "disabled")
         self._message.configure(state=tk.NORMAL if snapshot and not self._busy else tk.DISABLED)
 
     def set_status(self, message: str) -> None:

@@ -2,10 +2,11 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from git.exc import GitCommandError
 
-from .model import Change, ChangeKind, CommitSummary, GitRepository, RepositoryState
+from .model import BranchInfo, Change, ChangeKind, CommitSummary, GitRepository, RepositoryState
 from .view import GitView, ViewActions
 
 
@@ -17,6 +18,7 @@ class GitController:
         self._view = view
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="git")
         self._repository: GitRepository | None = None
+        self._snapshot: RepositoryState | None = None
         self._diff_target: tuple[str, object] | None = None
         self._graph_all_branches = True
         self._busy = False
@@ -24,6 +26,10 @@ class GitController:
             open_repository=self.open_repository,
             clone=self.ask_clone,
             refresh=self.refresh,
+            switch_branch=self.switch_branch,
+            create_branch=self.ask_create_branch,
+            switch_worktree=self.switch_worktree,
+            manage_worktrees=self.ask_manage_worktrees,
             stage_selected=self.stage_selected,
             stage_all=self.stage_all,
             unstage_selected=self.unstage_selected,
@@ -85,6 +91,7 @@ class GitController:
             )
 
     def _render(self, snapshot: RepositoryState, preserve_selection: bool, status: str) -> None:
+        self._snapshot = snapshot
         self._view.show_repository(snapshot, preserve_selection)
         self._view.set_status(status)
         self._diff_target = None
@@ -184,6 +191,108 @@ class GitController:
         self._graph_all_branches = all_branches
         label = "全ブランチを表示しています" if all_branches else "現在のブランチを表示しています"
         self.refresh(label)
+
+    def switch_branch(self, branch: BranchInfo) -> None:
+        repository = self._repository
+        if repository is None or self._busy:
+            return
+        if branch.is_current:
+            return
+        if not branch.is_remote and branch.worktree_path is not None:
+            jump = self._view.ask_confirm(
+                "別 Worktree で使用中",
+                f"ブランチ '{branch.name}' は別の Worktree でチェックアウトされています。\n\n"
+                f"{branch.worktree_path}\n\n"
+                "その Worktree に切り替えますか？",
+            )
+            if jump:
+                self.switch_worktree(branch.worktree_path)
+            else:
+                self._view.sync_selectors()
+            return
+        self._mutate(
+            f"ブランチ '{branch.name}' への切り替え",
+            lambda: repository.switch_branch(branch),
+        )
+
+    def ask_create_branch(self) -> None:
+        if self._snapshot is not None and self._snapshot.has_head and not self._busy:
+            self._view.ask_create_branch(self._snapshot, self.create_branch)
+
+    def create_branch(self, name: str, start_point: str) -> None:
+        repository = self._repository
+        if repository is None or self._busy:
+            return
+        self._mutate(
+            f"ブランチ '{name}' の作成",
+            lambda: repository.create_branch(name, start_point),
+        )
+
+    def switch_worktree(self, path: Path) -> None:
+        if self._repository is None or self._busy:
+            return
+        if self._repository.path.resolve() == path.resolve():
+            return
+        self._load("Worktree の切り替え", lambda: GitRepository.open(str(path)))
+
+    def ask_manage_worktrees(self) -> None:
+        if self._snapshot is not None and not self._busy:
+            self._view.ask_manage_worktrees(
+                self._snapshot,
+                on_switch=self.switch_worktree,
+                on_add=self.add_worktree,
+                on_remove=self.remove_worktree,
+            )
+
+    def add_worktree(
+        self, parent: str, folder_name: str, branch: str, create_branch: bool
+    ) -> None:
+        repository = self._repository
+        if repository is None or self._busy:
+            return
+
+        def create_and_open() -> GitRepository:
+            target = repository.add_worktree(
+                parent, folder_name, branch=branch, create_branch=create_branch
+            )
+            return GitRepository.open(str(target))
+
+        self._load("Worktree の作成", create_and_open)
+
+    def remove_worktree(self, path: Path, force: bool = False) -> None:
+        repository = self._repository
+        if repository is None or self._busy:
+            return
+
+        label = "Worktree の強制削除" if force else "Worktree の削除"
+
+        def done(_result: None) -> None:
+            self.refresh(f"{label}が完了しました")
+
+        def failed(error: Exception) -> None:
+            message = _error_message(error)
+            if not force and isinstance(error, GitCommandError) and (
+                "--force" in message or "modified or untracked" in message
+            ):
+                retry = self._view.ask_confirm(
+                    "未コミットの変更があります",
+                    f"次の Worktree には未コミットの変更または未追跡ファイルが含まれています。\n\n"
+                    f"{path}\n\n"
+                    "変更を破棄して強制削除（--force）しますか？",
+                    warning=True,
+                )
+                if retry:
+                    self.remove_worktree(path, force=True)
+                    return
+            self._show_error(label, error)
+            self.refresh(f"{label}に失敗しました")
+
+        self._submit(
+            lambda: repository.remove_worktree(path, force=force),
+            done,
+            failed,
+            f"{label}中…",
+        )
 
     def stage_selected(self) -> None:
         repository = self._repository

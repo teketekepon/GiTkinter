@@ -52,6 +52,41 @@ class CommitSummary:
 
 
 @dataclass(frozen=True)
+class WorktreeInfo:
+    path: Path
+    branch: str | None
+    head_short: str
+    is_main: bool
+    is_current: bool
+    is_detached: bool = False
+    is_bare: bool = False
+    is_locked: bool = False
+    is_prunable: bool = False
+
+    @property
+    def display_branch(self) -> str:
+        if self.branch:
+            return self.branch
+        if self.is_bare:
+            return "bare"
+        if self.is_detached:
+            return f"detached ({self.head_short})" if self.head_short else "detached"
+        return "コミット前"
+
+    @property
+    def can_remove(self) -> bool:
+        return not (self.is_main or self.is_current or self.is_locked)
+
+
+@dataclass(frozen=True)
+class BranchInfo:
+    name: str
+    is_remote: bool
+    is_current: bool
+    worktree_path: Path | None = None
+
+
+@dataclass(frozen=True)
 class RepositoryState:
     path: Path
     branch: str
@@ -60,6 +95,8 @@ class RepositoryState:
     changes: tuple[Change, ...]
     commits: tuple[CommitSummary, ...]
     graph_all_branches: bool = True
+    branches: tuple[BranchInfo, ...] = ()
+    worktrees: tuple[WorktreeInfo, ...] = ()
 
     @property
     def can_commit(self) -> bool:
@@ -161,6 +198,111 @@ def _format_diff_output(output: bytes) -> str:
     return preview
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+
+
+def _validate_folder_name(name: str) -> str:
+    if not name or name in {".", ".."} or any(char in name for char in "/\\:"):
+        raise ValueError("保存先にはフォルダー名を1つ入力してください。")
+    if os.name == "nt" and os.path.isreserved(name):
+        raise ValueError("Windows で使用できるフォルダー名を入力してください。")
+    return name
+
+
+def _parse_worktrees(output: bytes, current_path: Path) -> tuple[WorktreeInfo, ...]:
+    if not output:
+        return ()
+    text = output.decode("utf-8", errors="replace")
+    worktrees: list[WorktreeInfo] = []
+    blocks = [block for block in text.replace("\r\n", "\n").split("\n\n") if block.strip()]
+    for index, block in enumerate(blocks):
+        wt_path: Path | None = None
+        head_short = ""
+        branch: str | None = None
+        is_detached = False
+        is_bare = False
+        is_locked = False
+        is_prunable = False
+        for line in block.splitlines():
+            if line.startswith("worktree "):
+                wt_path = Path(line.removeprefix("worktree ")).resolve()
+            elif line.startswith("HEAD "):
+                sha = line.removeprefix("HEAD ").strip()
+                head_short = "" if set(sha) == {"0"} else sha[:7]
+            elif line.startswith("branch "):
+                branch = line.removeprefix("branch ").removeprefix("refs/heads/")
+            elif line == "detached":
+                is_detached = True
+            elif line == "bare":
+                is_bare = True
+            elif line == "locked" or line.startswith("locked "):
+                is_locked = True
+            elif line == "prunable" or line.startswith("prunable "):
+                is_prunable = True
+        if wt_path is not None:
+            worktrees.append(
+                WorktreeInfo(
+                    path=wt_path,
+                    branch=branch,
+                    head_short=head_short,
+                    is_main=index == 0,
+                    is_current=_same_path(wt_path, current_path),
+                    is_detached=is_detached,
+                    is_bare=is_bare,
+                    is_locked=is_locked,
+                    is_prunable=is_prunable,
+                )
+            )
+    return tuple(worktrees)
+
+
+def _parse_branches(
+    output: bytes,
+    worktrees: tuple[WorktreeInfo, ...],
+    current_branch: str | None,
+) -> tuple[BranchInfo, ...]:
+    if not output:
+        return ()
+    worktree_by_branch = {
+        wt.branch: wt.path
+        for wt in worktrees
+        if wt.branch is not None and not wt.is_current
+    }
+    locals_: list[BranchInfo] = []
+    remotes: list[BranchInfo] = []
+    text = output.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if not line:
+            continue
+        fields = line.split("\x00")
+        refname = fields[0]
+        symref = fields[1] if len(fields) > 1 else ""
+        if symref:
+            continue
+        if refname.startswith("refs/heads/"):
+            name = refname.removeprefix("refs/heads/")
+            locals_.append(
+                BranchInfo(
+                    name=name,
+                    is_remote=False,
+                    is_current=name == current_branch,
+                    worktree_path=worktree_by_branch.get(name),
+                )
+            )
+        elif refname.startswith("refs/remotes/"):
+            name = refname.removeprefix("refs/remotes/")
+            remotes.append(
+                BranchInfo(
+                    name=name,
+                    is_remote=True,
+                    is_current=False,
+                    worktree_path=None,
+                )
+            )
+    return tuple(locals_ + remotes)
+
+
 def _parse_status(output: bytes) -> tuple[Change, ...]:
     records = iter(os.fsdecode(output.rstrip(b"\0")).split("\0"))
     changes = []
@@ -210,11 +352,7 @@ class GitRepository:
         if not parent_path.is_dir():
             raise ValueError("保存先の親フォルダーを選択してください。")
 
-        name = name or _clone_name(source)
-        if name in {".", ".."} or any(char in name for char in "/\\:"):
-            raise ValueError("保存先にはフォルダー名を1つ入力してください。")
-        if os.name == "nt" and os.path.isreserved(name):
-            raise ValueError("Windows で使用できるフォルダー名を入力してください。")
+        name = _validate_folder_name(name or _clone_name(source))
         return cls(Repo.clone_from(source, parent_path / name, env=_REMOTE_ENV))
 
     def snapshot(
@@ -224,8 +362,10 @@ class GitRepository:
         has_head = head.is_valid()
         if head.is_detached:
             branch = f"detached HEAD ({head.commit.hexsha[:7]})"
+            current_branch: str | None = None
         else:
             branch = self._repo.active_branch.name
+            current_branch = branch
 
         status = self._repo.git.status(
             "--porcelain=v1", "-z", "--untracked-files=all", "--renames",
@@ -234,10 +374,36 @@ class GitRepository:
         commits = self._read_commits(
             has_head=has_head, all_branches=all_branches, max_commits=max_commits
         )
+        worktrees = self._read_worktrees()
+        branches = self._read_branches(worktrees, current_branch)
         return RepositoryState(
             self.path, branch, has_head, bool(self._repo.remotes),
             _parse_status(status), commits, graph_all_branches=all_branches,
+            branches=branches, worktrees=worktrees,
         )
+
+    def _read_worktrees(self) -> tuple[WorktreeInfo, ...]:
+        status, output, _stderr = self._repo.git.worktree(
+            "list", "--porcelain",
+            with_extended_output=True, with_exceptions=False, stdout_as_string=False,
+        )
+        if status != 0 or not output:
+            return ()
+        return _parse_worktrees(output, self.path)
+
+    def _read_branches(
+        self, worktrees: tuple[WorktreeInfo, ...], current_branch: str | None
+    ) -> tuple[BranchInfo, ...]:
+        status, output, _stderr = self._repo.git.for_each_ref(
+            "--format=%(refname)%00%(symref)",
+            "--sort=refname",
+            "refs/heads",
+            "refs/remotes",
+            with_extended_output=True, with_exceptions=False, stdout_as_string=False,
+        )
+        if status != 0 or not output:
+            return ()
+        return _parse_branches(output, worktrees, current_branch)
 
     def _read_commits(
         self, *, has_head: bool, all_branches: bool, max_commits: int
@@ -332,6 +498,72 @@ class GitRepository:
 
     def pull(self) -> None:
         self._repo.git.pull("--ff-only", "--no-rebase", env=_REMOTE_ENV)
+
+    def switch_branch(self, branch: BranchInfo) -> None:
+        if branch.is_remote:
+            local_name = branch.name.split("/", 1)[1] if "/" in branch.name else branch.name
+            local_exists = any(head.name == local_name for head in self._repo.heads)
+            if local_exists:
+                self._repo.git.switch(local_name)
+            else:
+                self._repo.git.switch("-c", local_name, "--track", branch.name)
+        else:
+            self._repo.git.switch(branch.name)
+
+    def create_branch(self, name: str, start_point: str = "") -> None:
+        branch_name = name.strip()
+        if not branch_name:
+            raise ValueError("ブランチ名を入力してください。")
+        args = ["-c", branch_name]
+        if start_point.strip():
+            args.append(start_point.strip())
+        self._repo.git.switch(*args)
+
+    def add_worktree(
+        self,
+        parent: str,
+        folder_name: str,
+        *,
+        branch: str,
+        create_branch: bool = False,
+        start_point: str = "",
+    ) -> Path:
+        parent_path = Path(parent).expanduser().resolve()
+        if not parent_path.is_dir():
+            raise ValueError("保存先の親フォルダーを選択してください。")
+        name = _validate_folder_name(folder_name.strip())
+        target_path = parent_path / name
+        if target_path.exists():
+            raise ValueError(f"保存先 '{target_path}' は既に存在します。")
+
+        branch_name = branch.strip()
+        if not branch_name:
+            raise ValueError("ブランチ名を入力してください。")
+
+        if create_branch:
+            args = ["add", "-b", branch_name, str(target_path)]
+            if start_point.strip():
+                args.append(start_point.strip())
+        else:
+            local_names = {head.name for head in self._repo.heads}
+            if branch_name in local_names:
+                args = ["add", str(target_path), branch_name]
+            else:
+                local_name = branch_name.split("/", 1)[1] if "/" in branch_name else branch_name
+                if local_name in local_names:
+                    args = ["add", str(target_path), local_name]
+                else:
+                    args = ["add", "--track", "-b", local_name, str(target_path), branch_name]
+
+        self._repo.git.worktree(*args)
+        return target_path
+
+    def remove_worktree(self, worktree_path: Path, *, force: bool = False) -> None:
+        args = ["remove"]
+        if force:
+            args.append("--force")
+        args.append(str(worktree_path))
+        self._repo.git.worktree(*args)
 
     def close(self) -> None:
         self._repo.close()
